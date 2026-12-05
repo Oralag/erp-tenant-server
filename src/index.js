@@ -4252,6 +4252,17 @@ router.post('/goods/BomGoods/del', async (req, res) => {
 
 // 小程序/官网下单扣哪条库存：优先「默认仓库」设置（sys_params.default_warehouse_id）里的那条，
 // 其次未停用仓库里库存最多的；以前按 warehouse_id 最小挑，会扣到「默认仓库」或没填仓库的旧记录
+// 商品 ID 按部署数据库分配；试用站及其他实例不使用正式站的例外。
+const MINI_NEGATIVE_STOCK_DEFAULTS = new Map(process.env.RENDER_EXTERNAL_URL?.replace(/\/$/, '') === 'https://erp-server-xsji.onrender.com' ? [
+  [845, 99], // 蒙古乳清饮料
+  [989, 99], // 蒙古黄油/瓶装成品
+] : [])
+
+function miniAvailableStock(goodsId, actualStock) {
+  if (actualStock > 0) return actualStock
+  return MINI_NEGATIVE_STOCK_DEFAULTS.get(Number(goodsId)) ?? actualStock
+}
+
 async function pickOrderStockRow(client, goodsId) {
   const def = (await client.query(`SELECT value FROM sys_params WHERE key='default_warehouse_id' ORDER BY id LIMIT 1`)).rows[0]
   const defId = Number(def?.value || 0)
@@ -4761,7 +4772,7 @@ app.get('/miniapi/goods/list', async (req, res) => {
       item.sales_count = (salesMap[g.id] || 0) + item.baseSales
       item.avg_rating = reviewMap[g.id]?.avg || 0
       item.review_count = reviewMap[g.id]?.cnt || 0
-      item.stock = stockMap[g.id] || 0
+      item.stock = miniAvailableStock(g.id, stockMap[g.id] || 0)
       return item
     })
     return ok(res, { rows: pageData, total, page: pageNum, list_rows: pageSize })
@@ -4779,7 +4790,7 @@ app.get('/miniapi/goods/detail/:id', async (req, res) => {
     if (!r.rows[0]) return fail(res, '商品不存在')
     const goods = parseBrandGoods(r.rows[0])
     const stock = await pool.query(`SELECT COALESCE(SUM(qty),0) as total FROM stock_inventory WHERE goods_id=$1`, [r.rows[0].id])
-    goods.stock = parseInt(stock.rows[0].total)
+    goods.stock = miniAvailableStock(goods.id, parseInt(stock.rows[0].total))
     // 销量统计
     const salesRow = (await pool.query(
       `SELECT COALESCE(SUM(i.qty),0) as total FROM mini_order_items i JOIN mini_orders o ON o.id=i.order_id WHERE i.goods_id=$1 AND o.status>=1`,
@@ -5005,6 +5016,7 @@ app.post('/miniapi/order/create', miniAuth, async (req, res) => {
 
       // 锁库存 + 校验 + 扣减（防超卖）
       const stockSnapshot = []
+      const pendingStock = new Map()
       for (const item of validItems) {
         const inv = await pickOrderStockRow(client, item.goods_id)
         if (!inv) {
@@ -5012,12 +5024,14 @@ app.post('/miniapi/order/create', miniAuth, async (req, res) => {
           err.userMessage = err.message
           throw err
         }
-        const before = parseFloat(inv.qty)
-        if (before < item.qty) {
+        const stockKey = `${item.goods_id}:${inv.warehouse_id}`
+        const before = pendingStock.get(stockKey) ?? parseFloat(inv.qty)
+        if (before < item.qty && !MINI_NEGATIVE_STOCK_DEFAULTS.has(Number(item.goods_id))) {
           const err = new Error(`商品「${item.goods_name}」库存不足，剩余 ${before}`)
           err.userMessage = err.message
           throw err
         }
+        pendingStock.set(stockKey, before - item.qty)
         stockSnapshot.push({ ...item, warehouse_id: inv.warehouse_id, warehouse_name: inv.warehouse_name, before })
       }
 
@@ -10349,7 +10363,7 @@ app.post('/miniapi/cart/validate', async (req, res) => {
       goods: rows.map(r => ({
         goods_id: r.id,
         price: Number(r.sell_price || 0),
-        stock: Number(r.stock || 0),
+        stock: miniAvailableStock(r.id, Number(r.stock || 0)),
       })),
     })
   } catch(e) { fail(res, e.message) }
